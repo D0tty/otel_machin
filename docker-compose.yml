@@ -1,0 +1,91 @@
+name: mlflow-otel-poc
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: mlflow
+      POSTGRES_PASSWORD: mlflow
+      POSTGRES_DB: mlflow
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlflow"]
+      interval: 3s
+      retries: 20
+
+  s3:
+    # MinIO no longer publishes public images -> SeaweedFS as S3-compatible store
+    build: { context: ., dockerfile: s3/Dockerfile }
+    command: server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -ip.bind=0.0.0.0
+    volumes: [s3data:/data]
+    ports: ["8333:8333"]
+
+  s3-init:
+    image: amazon/aws-cli:latest
+    depends_on: [s3]
+    environment:
+      AWS_ACCESS_KEY_ID: mlflowaccess
+      AWS_SECRET_ACCESS_KEY: mlflowsecret
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in $(seq 1 30); do
+          aws --endpoint-url http://s3:8333 s3api head-bucket --bucket mlflow 2>/dev/null && exit 0
+          aws --endpoint-url http://s3:8333 s3 mb s3://mlflow && exit 0
+          sleep 2
+        done; exit 1
+
+  mlflow:
+    build: ./mlflow
+    depends_on:
+      postgres: { condition: service_healthy }
+      s3-init: { condition: service_completed_successfully }
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://s3:8333
+      AWS_ACCESS_KEY_ID: mlflowaccess
+      AWS_SECRET_ACCESS_KEY: mlflowsecret
+      AWS_DEFAULT_REGION: us-east-1
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --backend-store-uri=postgresql://mlflow:mlflow@postgres:5432/mlflow
+      - --artifacts-destination=s3://mlflow/artifacts
+      - --serve-artifacts
+      - --enable-workspaces
+      - --allowed-hosts=*
+    # NOTE: deliberately no published port: MLflow is only reachable through auth-proxy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      retries: 40
+
+  auth-proxy:
+    build: { context: ., dockerfile: envoy/Dockerfile }
+    depends_on:
+      mlflow: { condition: service_healthy }
+    ports: ["8080:8080"]
+
+  otel-collector:
+    build: { context: ., dockerfile: otel/Dockerfile }
+    depends_on: [auth-proxy]
+    ports: ["4317:4317", "4318:4318", "13133:13133"]
+
+  tester:
+    # one-shot e2e test, runs inside the network: docker compose run --rm --build tester
+    profiles: [test]
+    build: { context: ., dockerfile: scripts/Dockerfile.tester }
+    depends_on: [otel-collector]
+
+  demo:
+    # realistic producer using the MLflow tracing SDK: docker compose run --rm --build demo [--protocol grpc -n 10]
+    profiles: [demo]
+    build: { context: ., dockerfile: scripts/Dockerfile.tester }
+    depends_on: [otel-collector]
+    entrypoint: ["python", "scripts/demo_app.py"]
+
+volumes:
+  pgdata:
+  s3data:

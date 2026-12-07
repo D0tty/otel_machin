@@ -1,0 +1,57 @@
+# OTel collector in front of MLflow.
+# Clients send OTLP with:  Authorization, X-MLFLOW-WORKSPACE, x-mlflow-experiment-id
+# The collector keeps those as request metadata and re-emits them on the export to MLflow.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  headers_setter:
+    headers:
+      - action: upsert
+        key: Authorization
+        from_context: authorization
+      - action: upsert
+        key: X-MLFLOW-WORKSPACE
+        from_context: x-mlflow-workspace
+        default_value: default
+      - action: upsert
+        key: x-mlflow-experiment-id
+        from_context: x-mlflow-experiment-id
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        include_metadata: true   # gRPC metadata -> client.Info.Metadata
+      http:
+        endpoint: 0.0.0.0:4318
+        include_metadata: true   # HTTP headers  -> client.Info.Metadata
+
+processors:
+  batch:
+    # Without metadata_keys the batch processor drops request metadata. With it, batches are
+    # partitioned per (token, workspace, experiment) so spans from different callers never mix.
+    metadata_keys: [authorization, x-mlflow-workspace, x-mlflow-experiment-id]
+    metadata_cardinality_limit: 1000
+    timeout: 2s
+
+exporters:
+  debug:
+    verbosity: basic
+  otlphttp/mlflow:
+    traces_endpoint: http://auth-proxy:8080/v1/traces   # through the auth proxy, not straight to MLflow
+    encoding: proto
+    compression: none
+    auth:
+      authenticator: headers_setter
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+
+service:
+  extensions: [health_check, headers_setter]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/mlflow, debug]
