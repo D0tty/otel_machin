@@ -31,6 +31,9 @@ check("proxy rejects missing token", requests.get(url).status_code == 401)
 check("proxy rejects garbage token", requests.get(url, headers={"Authorization": "Bearer nope"}).status_code == 401)
 check("proxy rejects expired token (>60s clock skew)", requests.get(url, headers={"Authorization": f"Bearer {jwt(ttl=-600)}"}).status_code == 401)
 check("proxy accepts valid token", requests.get(url, headers=AUTH).status_code == 200)
+COOKIE = {"Cookie": f"machin-auth={TOKEN}"}
+check("proxy accepts valid token in machin-auth cookie", requests.get(url, headers=COOKIE).status_code == 200)
+check("proxy rejects garbage machin-auth cookie", requests.get(url, headers={"Cookie": "machin-auth=nope"}).status_code == 401)
 
 # 2. workspace + experiments through the proxy (MLflow client sends Bearer token) -------
 os.environ["MLFLOW_TRACKING_URI"] = PROXY
@@ -72,12 +75,19 @@ def hdrs(token, workspace, exp):
     return {"authorization": f"Bearer {token}", "x-mlflow-workspace": workspace, "x-mlflow-experiment-id": exp}
 
 
+def hdrs_cookie(token, workspace, exp):
+    return {"cookie": f"machin-auth={token}", "x-mlflow-workspace": workspace, "x-mlflow-experiment-id": exp}
+
+
 sent = {
     "http": send(HttpExp(endpoint=OTEL_HTTP, headers=hdrs(TOKEN, ws, exp_ws)), "root-via-http"),
     "grpc": send(GrpcExp(endpoint=OTEL_GRPC, insecure=True, headers=hdrs(TOKEN, ws, exp_ws)), "root-via-grpc"),
     "default_ws": send(HttpExp(endpoint=OTEL_HTTP, headers=hdrs(TOKEN, "default", exp_default)), "root-default-ws"),
     "bad_token": send(HttpExp(endpoint=OTEL_HTTP, headers=hdrs("not-a-jwt", ws, exp_ws)), "root-bad-token"),
     "no_token": send(HttpExp(endpoint=OTEL_HTTP, headers={"x-mlflow-workspace": ws, "x-mlflow-experiment-id": exp_ws}), "root-no-token"),
+    "cookie_http": send(HttpExp(endpoint=OTEL_HTTP, headers=hdrs_cookie(TOKEN, ws, exp_ws)), "root-cookie-http"),
+    "cookie_grpc": send(GrpcExp(endpoint=OTEL_GRPC, insecure=True, headers=hdrs_cookie(TOKEN, ws, exp_ws)), "root-cookie-grpc"),
+    "bad_cookie": send(HttpExp(endpoint=OTEL_HTTP, headers=hdrs_cookie("not-a-jwt", ws, exp_ws)), "root-bad-cookie"),
     "cross_ws": send(HttpExp(endpoint=OTEL_HTTP, headers=hdrs(TOKEN, "default", exp_ws)), "root-cross-ws"),
 }
 print("sent trace ids:", sent)
@@ -94,7 +104,7 @@ def names_in(workspace, exp):
 deadline = time.time() + 30
 while time.time() < deadline:
     got_ws = names_in(ws, exp_ws)
-    if {"root-via-http", "root-via-grpc"} <= got_ws:
+    if {"root-via-http", "root-via-grpc", "root-cookie-http", "root-cookie-grpc"} <= got_ws:
         break
     time.sleep(2)
 time.sleep(5)  # give rejected exports time to (not) land
@@ -105,6 +115,9 @@ print("spans in default exp:  ", sorted(n for n in got_default if n))
 
 check("OTLP/HTTP trace landed in workspace experiment", "root-via-http" in got_ws)
 check("OTLP/gRPC trace landed in workspace experiment", "root-via-grpc" in got_ws)
+check("OTLP/HTTP trace with machin-auth cookie landed", "root-cookie-http" in got_ws)
+check("OTLP/gRPC trace with machin-auth cookie landed", "root-cookie-grpc" in got_ws)
+check("bad cookie trace was rejected (not stored)", "root-bad-cookie" not in got_ws)
 check("child spans preserved", "child-llm-call" in got_ws)
 check("default-workspace trace landed in default experiment", "root-default-ws" in got_default)
 check("bad token trace was rejected (not stored)", "root-bad-token" not in got_ws)

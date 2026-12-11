@@ -31,3 +31,11 @@ All times 2026-12-05 (UTC).
 | 20 | 16:35 | Second run: traces + tags in Postgres, but verification found 0 | `get_last_active_trace_id()` is `None` in OTLP-only mode. Now capturing `span.trace_id` inside the root span. |
 | 21 | 16:37 | Runs over HTTP and gRPC | **5/5 and 8/8 traces found**, 5–6 spans each, span types and tags intact. e2e suite still 13/13. |
 
+### 2026-12-10 — cookie-based auth (`Cookie: machin-auth=<jwt>`)
+
+| # | Time | Action | Result / Decision |
+|---|------|--------|-------------------|
+| 22 | — | Need: the auth token travels as a cookie, not `Authorization` | Collector: `cookie` added to `batch.metadata_keys`, `headers_setter` upserts `Cookie` from context. Envoy: `from_cookies: [machin-auth]` + explicit `from_headers` (Authorization/Bearer), since `from_cookies` alone disables the default header lookup. |
+| 23 | — | MLflow REST client and cookies | `MLFLOW_TRACKING_TOKEN` → `Authorization: Bearer` only, no cookie setting. `demo_app.py --auth cookie` registers a `RequestHeaderProvider` adding `Cookie`. For OTLP, `OTEL_EXPORTER_OTLP_TRACES_HEADERS=cookie=machin-auth%3D<jwt>`. |
+| 24 | — | e2e + demo | **18/18** (new: cookie accepted/rejected at proxy; cookie-only traces over HTTP and gRPC land; bad cookie rejected). `demo --auth cookie`: 4/4 over HTTP and 4/4 over gRPC. |
+

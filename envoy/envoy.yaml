@@ -1,4 +1,5 @@
-# Auth proxy in front of MLflow: validates "Authorization: Bearer <JWT>" against a local JWKS.
+# Auth proxy in front of MLflow: validates "Authorization: Bearer <JWT>" or "Cookie: machin-auth=<JWT>"
+# against a local JWKS.
 static_resources:
   listeners:
     - name: ingress
@@ -31,7 +32,10 @@ static_resources:
                         poc:
                           issuer: poc-issuer
                           audiences: [mlflow]
-                          forward: true                     # keep the Authorization header for upstream
+                          forward: true                     # keep the Authorization header / cookie for upstream
+                          from_headers:                     # explicit, because from_cookies disables the default
+                            - { name: Authorization, value_prefix: "Bearer " }
+                          from_cookies: [machin-auth]       # Cookie: machin-auth=<jwt> (browsers, cookie-based clients)
                           claim_to_headers:                 # expose identity to MLflow (informational)
                             - { header_name: x-auth-user, claim_name: sub }
                           payload_in_metadata: jwt_payload

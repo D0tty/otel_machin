@@ -24,6 +24,9 @@ p.add_argument("--workspace", default=None, help="MLflow workspace (default: cre
 p.add_argument("--experiment", default="support-assistant", help="experiment name (created if missing)")
 p.add_argument("-n", "--requests", type=int, default=5, help="number of user requests to simulate")
 p.add_argument("--token", default=os.environ.get("JWT"), help="Bearer JWT (default: minted with gen_jwt.py)")
+p.add_argument("--auth", choices=["header", "cookie"], default="header",
+               help="send the JWT as 'Authorization: Bearer' or as 'Cookie: <cookie-name>=<jwt>'")
+p.add_argument("--cookie-name", default="machin-auth", help="cookie carrying the JWT when --auth cookie")
 p.add_argument("--user", default="alice", help="JWT subject when minting a token")
 p.add_argument("--proxy", default=os.environ.get("PROXY_URL", "http://auth-proxy:8080"))
 p.add_argument("--otel-http", default=os.environ.get("OTEL_HTTP", "http://otel-collector:4318/v1/traces"))
@@ -36,9 +39,28 @@ token = args.token or subprocess.check_output(
 
 # --- 1. setup through the auth proxy with the normal MLflow client -------------------------
 os.environ["MLFLOW_TRACKING_URI"] = args.proxy
-os.environ["MLFLOW_TRACKING_TOKEN"] = token
+auth_header = ({"authorization": f"Bearer {token}"} if args.auth == "header"
+               else {"cookie": f"{args.cookie_name}={token}"})
+if args.auth == "header":
+    os.environ["MLFLOW_TRACKING_TOKEN"] = token  # MLflow REST client -> "Authorization: Bearer <token>"
 import mlflow  # noqa: E402
 from mlflow import MlflowClient  # noqa: E402
+
+if args.auth == "cookie":
+    # MLflow has no env var for a cookie. A RequestHeaderProvider adds it to every REST call.
+    # Real deployments: ship this class in a package with an `mlflow.request_header_provider`
+    # entry point instead of registering it through the private registry like here.
+    from mlflow.tracking.request_header.abstract_request_header_provider import RequestHeaderProvider
+    from mlflow.tracking.request_header.registry import _request_header_provider_registry
+
+    class CookieAuthProvider(RequestHeaderProvider):
+        def in_context(self):
+            return True
+
+        def request_headers(self):
+            return {"Cookie": auth_header["cookie"]}
+
+    _request_header_provider_registry.register(CookieAuthProvider)
 
 workspace = args.workspace or f"demo-{uuid.uuid4().hex[:6]}"
 if workspace not in [w.name for w in mlflow.list_workspaces()]:
@@ -47,13 +69,13 @@ mlflow.set_workspace(workspace)
 client = MlflowClient()
 exp = client.get_experiment_by_name(args.experiment)
 exp_id = exp.experiment_id if exp else client.create_experiment(args.experiment)
-print(f"workspace={workspace} experiment={args.experiment} ({exp_id}) protocol={args.protocol}")
+print(f"workspace={workspace} experiment={args.experiment} ({exp_id}) protocol={args.protocol} auth={args.auth}")
 
 # --- 2. point MLflow tracing at the collector (standard OTel env vars) ---------------------
 # Must be set before the first trace: MLflow builds its tracer provider lazily. With an OTLP
 # endpoint set, MLflow exports to it *instead of* the tracking server. The exporter reads
 # its headers from OTEL_EXPORTER_OTLP_TRACES_HEADERS (values URL-encoded per the OTel spec).
-headers = {"authorization": f"Bearer {token}", "x-mlflow-workspace": workspace, "x-mlflow-experiment-id": exp_id}
+headers = {**auth_header, "x-mlflow-workspace": workspace, "x-mlflow-experiment-id": exp_id}
 os.environ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = args.otel_http if args.protocol == "http" else args.otel_grpc
 os.environ["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] = "http/protobuf" if args.protocol == "http" else "grpc"
 os.environ["OTEL_EXPORTER_OTLP_TRACES_HEADERS"] = ",".join(f"{k}={urllib.parse.quote(v)}" for k, v in headers.items())

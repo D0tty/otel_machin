@@ -1,5 +1,5 @@
 # OTel collector in front of MLflow.
-# Clients send OTLP with:  Authorization, X-MLFLOW-WORKSPACE, x-mlflow-experiment-id
+# Clients send OTLP with:  Authorization and/or Cookie (machin-auth=<jwt>), X-MLFLOW-WORKSPACE, x-mlflow-experiment-id
 # The collector keeps those as request metadata and re-emits them on the export to MLflow.
 extensions:
   health_check:
@@ -9,6 +9,9 @@ extensions:
       - action: upsert
         key: Authorization
         from_context: authorization
+      - action: upsert              # whole Cookie header, e.g. "machin-auth=<jwt>"; skipped when the caller sent none
+        key: Cookie
+        from_context: cookie
       - action: upsert
         key: X-MLFLOW-WORKSPACE
         from_context: x-mlflow-workspace
@@ -31,7 +34,7 @@ processors:
   batch:
     # Without metadata_keys the batch processor drops request metadata. With it, batches are
     # partitioned per (token, workspace, experiment) so spans from different callers never mix.
-    metadata_keys: [authorization, x-mlflow-workspace, x-mlflow-experiment-id]
+    metadata_keys: [authorization, cookie, x-mlflow-workspace, x-mlflow-experiment-id]
     metadata_cardinality_limit: 1000
     timeout: 2s
 

@@ -4,7 +4,7 @@
 **It works.** An OpenTelemetry Collector (contrib 0.166.0) receives OTLP traces (gRPC or HTTP) with the
 caller's `Authorization: Bearer <JWT>` header, keeps that header as request metadata and re-sends it,
 plus the MLflow routing headers, to MLflow 3.18.0 **through the JWT auth proxy**. MLflow runs with
-workspaces enabled, Postgres as backend store and S3 (SeaweedFS) for artifacts. End-to-end test: **13/13 passed**.
+workspaces enabled, Postgres as backend store and S3 (SeaweedFS) for artifacts. End-to-end test: **18/18 passed**.
 
 ```
 app ──OTLP gRPC/HTTP──▶ otel-collector ──OTLP/HTTP proto──▶ auth-proxy (Envoy, JWT) ──▶ mlflow ──▶ postgres (runs, traces/spans)
@@ -17,20 +17,32 @@ app ──OTLP gRPC/HTTP──▶ otel-collector ──OTLP/HTTP proto──▶ 
 ## Headers a client must send to the collector
 | Header | Purpose | If missing |
 |---|---|---|
-| `Authorization: Bearer <jwt>` | checked by the auth proxy | 401 at proxy, trace dropped |
+| `Authorization: Bearer <jwt>` **or** `Cookie: machin-auth=<jwt>` | checked by the auth proxy | 401 at proxy, trace dropped |
 | `x-mlflow-experiment-id` | target experiment (required by MLflow `/v1/traces`) | rejected by MLflow (required header; not tested), trace dropped |
 | `X-MLFLOW-WORKSPACE` | target workspace | collector sets `default` |
 
 ## The key collector settings (`otel/collector.yaml`)
 1. `receivers.otlp.protocols.*.include_metadata: true`: keeps incoming headers as metadata.
-2. `processors.batch.metadata_keys: [authorization, x-mlflow-workspace, x-mlflow-experiment-id]`: **mandatory**.
+2. `processors.batch.metadata_keys: [authorization, cookie, x-mlflow-workspace, x-mlflow-experiment-id]`: **mandatory**.
    Without it the batch processor drops the metadata. It also partitions batches per token, workspace and
    experiment, so one caller's token is never used for another caller's spans.
 3. `extensions.headers_setter` with `from_context`, used as `exporters.otlphttp.auth.authenticator`.
 4. Exporter = `otlphttp` (`encoding: proto`) to `http://auth-proxy:8080/v1/traces`. MLflow only speaks OTLP/HTTP.
 
+## Cookie auth (`Cookie: machin-auth=<jwt>`)
+- **Collector:** `cookie` in `batch.metadata_keys` plus a `headers_setter` entry `Cookie ← from_context: cookie`. It forwards
+  the caller's whole `Cookie` header. If the caller sent none, no `Cookie` header is added.
+- **Proxy (Envoy):** `from_cookies: [machin-auth]` plus an explicit `from_headers: Authorization/Bearer` (setting
+  `from_cookies` disables Envoy's default header lookup). The same JWT checks apply, and the browser UI works by setting the cookie.
+- **OTLP clients:** `OTEL_EXPORTER_OTLP_TRACES_HEADERS=cookie=machin-auth%3D<jwt>,...` (the `=` inside the value
+  must be URL-encoded; several cookies: `a%3D1%3B%20b%3D2`).
+- **MLflow REST client:** `MLFLOW_TRACKING_TOKEN` only produces `Authorization: Bearer`. MLflow has no cookie setting,
+  so a `RequestHeaderProvider` adds the `Cookie` header (`demo_app.py --auth cookie`). For real use, ship it as a
+  package with an `mlflow.request_header_provider` entry point.
+
 ## Verified (scripts/e2e_test.py)
-- Proxy: missing, garbage or expired JWT → 401; valid → 200.
+- Proxy: missing, garbage or expired JWT → 401; valid → 200; valid / garbage `machin-auth` cookie → 200 / 401.
+- Traces sent with only the `machin-auth` cookie (HTTP and gRPC) land; a bad cookie is rejected.
 - Workspace created and experiments created through the proxy with the MLflow client (`MLFLOW_TRACKING_TOKEN`).
 - Trace via **OTLP/HTTP** and via **OTLP/gRPC** lands in the right workspace and experiment; child spans are kept.
 - Trace to the `default` workspace lands in the default experiment.
@@ -80,9 +92,10 @@ OTLP mode. Read `span.trace_id` instead.
 ```bash
 uv sync && uv run python scripts/gen_keys.py      # RSA key + JWKS (keys/)
 docker compose up -d --build                       # postgres, s3, s3-init, mlflow, auth-proxy, otel-collector
-docker compose run --rm --build tester             # e2e test (13 checks)
+docker compose run --rm --build tester             # e2e test (18 checks)
 docker compose run --rm --build demo               # realistic MLflow-SDK app → collector (OTLP/HTTP)
 docker compose run --rm --build demo --protocol grpc -n 20 --workspace default --experiment my-app
+docker compose run --rm --build demo --auth cookie  # JWT sent as Cookie: machin-auth=<jwt> (SDK + OTLP)
 uv run python scripts/gen_jwt.py alice             # mint a token for manual use
 docker compose down -v                             # tear down
 ```

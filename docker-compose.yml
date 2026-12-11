@@ -59,7 +59,7 @@ services:
     # NOTE: deliberately no published port: MLflow is only reachable through auth-proxy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:5000/health')"]
-      interval: 5s
+      interval: 120s
       retries: 40
 
   auth-proxy:
